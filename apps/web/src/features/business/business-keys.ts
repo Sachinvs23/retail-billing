@@ -17,11 +17,20 @@ export const businessKeys = {
   products: (businessId: string, ...segments: readonly string[]) =>
     businessKeys.scope(businessId, 'products', ...segments),
 
+  suppliers: (businessId: string, ...segments: readonly string[]) =>
+    businessKeys.scope(businessId, 'suppliers', ...segments),
+
   inventory: (
     businessId: string,
     storeId: string,
     ...segments: readonly string[]
   ) => businessKeys.storeScope(businessId, storeId, 'inventory', ...segments),
+
+  purchases: (
+    businessId: string,
+    storeId: string,
+    ...segments: readonly string[]
+  ) => businessKeys.storeScope(businessId, storeId, 'purchases', ...segments),
 
   discoveryList: () => ['businesses'] as const,
 

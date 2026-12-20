@@ -43,21 +43,20 @@ export default function Sidebar({
 }: SidebarProps) {
   const intl = useIntl();
   const { context, storeId } = useActiveBusinessContext();
-  const [storeSelection, setStoreSelection] = useState({
-    activeStoreId: storeId,
-    seenStoreId: storeId,
-  });
-  const [storeSwitchError, setStoreSwitchError] = useState<string | null>(null);
-
-  if (storeId !== storeSelection.seenStoreId) {
-    setStoreSelection({ activeStoreId: storeId, seenStoreId: storeId });
-  }
+  const [storeSwitchError, setStoreSwitchError] = useState<{
+    storeId: string | null;
+    message: string;
+  } | null>(null);
 
   const t = (id: string, values?: Record<string, string | number>) =>
     intl.formatMessage({ id }, values);
 
   const stores = context?.stores ?? [];
-  const selectedStoreId = storeSelection.activeStoreId ?? storeId;
+  const selectedStoreId = storeId;
+  const visibleStoreSwitchError =
+    storeSwitchError && storeSwitchError.storeId === storeId
+      ? storeSwitchError.message
+      : null;
   const businessName = context?.business.name ?? t('store.name');
   const storeName =
     stores.find((store) => store.id === selectedStoreId)?.name ??
@@ -77,13 +76,12 @@ export default function Sidebar({
 
     try {
       businessContext.selectStore(nextStoreId);
-      setStoreSelection({
-        activeStoreId: nextStoreId,
-        seenStoreId: nextStoreId,
-      });
       onNavigate();
     } catch {
-      setStoreSwitchError(t('sidebar.storeSwitchFailed'));
+      setStoreSwitchError({
+        storeId,
+        message: t('sidebar.storeSwitchFailed'),
+      });
     }
   }
 
@@ -176,9 +174,9 @@ export default function Sidebar({
             })}
           </div>
 
-          {storeSwitchError && (
+          {visibleStoreSwitchError && (
             <div className="business-switcher-error" role="alert">
-              {storeSwitchError}
+              {visibleStoreSwitchError}
             </div>
           )}
 

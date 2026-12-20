@@ -29,7 +29,7 @@ export default function StoreSetupPage() {
     setServerError(null);
 
     try {
-      const nextOutcome = await businessContext.restore();
+      const nextOutcome = await businessContext.restore({ force: true });
       const route = getBusinessSetupRoute(nextOutcome);
 
       if (route) {
