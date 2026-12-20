@@ -1,6 +1,13 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vite-plus/test';
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vite-plus/test';
 
-import { apiContext } from './api-context';
+import { apiContext, subscribeContextChange } from './api-context';
 
 describe('api context', () => {
   beforeEach(() => {
@@ -49,5 +56,46 @@ describe('api context', () => {
 
     expect(apiContext.getSessionGeneration()).toBeGreaterThan(generation);
     expect(apiContext.getToken()).toBeNull();
+  });
+
+  it('notifies subscribers only when business or store changes and unsubscribes cleanly', () => {
+    const listener = vi.fn();
+    const unsubscribe = subscribeContextChange(listener);
+
+    apiContext.setBusinessId('business-1');
+    apiContext.setBusinessId('business-1');
+    apiContext.setStoreId('store-1');
+    apiContext.setStoreId('store-1');
+    apiContext.clearStoreId();
+    apiContext.clearStoreId();
+    apiContext.setStoreId('store-2');
+    apiContext.clearBusinessId();
+    apiContext.clearBusinessId();
+    apiContext.setBusinessId('business-2');
+    apiContext.clearState();
+
+    expect(listener).toHaveBeenCalledTimes(7);
+
+    unsubscribe();
+    apiContext.setBusinessId('business-3');
+    apiContext.setStoreId('store-3');
+
+    expect(listener).toHaveBeenCalledTimes(7);
+  });
+
+  it('pins active business and store in memory against external localStorage mutation', () => {
+    apiContext.setBusinessId('business-1');
+    apiContext.setStoreId('store-1');
+
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem(
+        'retail_billing_business_id',
+        'business-other',
+      );
+      window.localStorage.setItem('retail_billing_store_id', 'store-other');
+    }
+
+    expect(apiContext.getBusinessId()).toBe('business-1');
+    expect(apiContext.getStoreId()).toBe('store-1');
   });
 });

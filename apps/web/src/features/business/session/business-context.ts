@@ -16,11 +16,15 @@ import type {
 import { isBusinessContextError } from '../utils/business-error';
 import { normalizeBusinessResponse } from '../utils/business-normalizer';
 
+export interface RestoreOptions {
+  force?: boolean;
+}
+
 export interface BusinessContextService {
   getBusinessId(): string | null;
   getStoreId(): string | null;
   getActiveContext(): BusinessContextData | undefined;
-  restore(): Promise<BusinessDiscoveryOutcome>;
+  restore(options?: RestoreOptions): Promise<BusinessDiscoveryOutcome>;
   refreshBusinessList(): Promise<BusinessContextData[]>;
   selectBusiness(
     context: BusinessContextData,
@@ -42,15 +46,39 @@ export function createBusinessContext(
   client: QueryClient,
 ): BusinessContextService {
   let restorePromise: Promise<BusinessDiscoveryOutcome> | null = null;
+  let restoredReadySession: { generation: number; businessId: string } | null =
+    null;
 
   function isCurrent(generation: number): boolean {
     return generation === apiContext.getSessionGeneration();
   }
 
+  function evictQueries(queryKey: readonly unknown[]): void {
+    void client.cancelQueries({ queryKey });
+    client.removeQueries({ queryKey });
+  }
+
   function removeBusinessQueries(businessId: string | null): void {
     if (businessId) {
-      client.removeQueries({ queryKey: businessKeys.root(businessId) });
+      evictQueries(businessKeys.root(businessId));
     }
+  }
+
+  function evictStoreQueries(businessId: string, storeId: string): void {
+    evictQueries(businessKeys.storeScope(businessId, storeId));
+  }
+
+  function syncDiscoveryListStores(
+    businessId: string,
+    stores: BusinessContextData['stores'],
+  ): void {
+    client.setQueryData<BusinessContextData[] | undefined>(
+      businessKeys.discoveryList(),
+      (existing) =>
+        existing?.map((entry) =>
+          entry.business.id === businessId ? { ...entry, stores } : entry,
+        ),
+    );
   }
 
   function activateContext(
@@ -65,6 +93,7 @@ export function createBusinessContext(
     const currentBusinessId = apiContext.getBusinessId();
 
     if (currentBusinessId && currentBusinessId !== context.business.id) {
+      restoredReadySession = null;
       removeBusinessQueries(currentBusinessId);
     }
 
@@ -99,10 +128,12 @@ export function createBusinessContext(
     );
 
     if (context.stores.length === 0) {
+      restoredReadySession = null;
       return { status: 'store-setup-required', context };
     }
 
     if (!store) {
+      restoredReadySession = null;
       return { status: 'store-selection-required', context };
     }
 
@@ -110,6 +141,8 @@ export function createBusinessContext(
   }
 
   function clear(): void {
+    restoredReadySession = null;
+    evictQueries(businessKeys.discoveryList());
     removeBusinessQueries(apiContext.getBusinessId());
     apiContext.clearBusinessId();
     apiContext.clearStoreId();
@@ -118,17 +151,52 @@ export function createBusinessContext(
   function discardStaleRestore(
     capturedBusinessId: string | null,
   ): BusinessDiscoveryOutcome {
+    restoredReadySession = null;
     removeBusinessQueries(capturedBusinessId);
     return { status: 'stale' };
   }
 
-  async function restore(): Promise<BusinessDiscoveryOutcome> {
+  function recordRestoredOutcome(
+    outcome: BusinessDiscoveryOutcome,
+    generation: number,
+  ): BusinessDiscoveryOutcome {
+    restoredReadySession =
+      outcome.status === 'ready'
+        ? { generation, businessId: outcome.context.business.id }
+        : null;
+    return outcome;
+  }
+
+  async function restore(
+    options?: RestoreOptions,
+  ): Promise<BusinessDiscoveryOutcome> {
     if (restorePromise) {
       return restorePromise;
     }
 
     const generation = apiContext.getSessionGeneration();
     const storedBusinessId = apiContext.getBusinessId();
+
+    if (
+      !options?.force &&
+      restoredReadySession &&
+      restoredReadySession.generation === generation &&
+      storedBusinessId !== null &&
+      restoredReadySession.businessId === storedBusinessId
+    ) {
+      const cachedContext = client.getQueryData<BusinessContextData>(
+        businessKeys.context(storedBusinessId),
+      );
+      const activeStoreId = apiContext.getStoreId();
+
+      if (
+        cachedContext &&
+        activeStoreId &&
+        cachedContext.stores.some((store) => store.id === activeStoreId)
+      ) {
+        return { status: 'ready', context: cachedContext };
+      }
+    }
 
     restorePromise = (async () => {
       if (storedBusinessId) {
@@ -139,8 +207,8 @@ export function createBusinessContext(
             return discardStaleRestore(storedBusinessId);
           }
 
-          return activateContext(
-            normalizeBusinessResponse(response),
+          return recordRestoredOutcome(
+            activateContext(normalizeBusinessResponse(response), generation),
             generation,
           );
         } catch (error) {
@@ -170,7 +238,10 @@ export function createBusinessContext(
       }
 
       if (businesses.length === 1) {
-        return activateContext(businesses[0]!, generation);
+        return recordRestoredOutcome(
+          activateContext(businesses[0]!, generation),
+          generation,
+        );
       }
 
       clear();
@@ -247,9 +318,7 @@ export function createBusinessContext(
     const previousStoreId = apiContext.getStoreId();
 
     if (previousStoreId && previousStoreId !== storeId) {
-      client.removeQueries({
-        queryKey: businessKeys.storeScope(businessId, previousStoreId),
-      });
+      evictStoreQueries(businessId, previousStoreId);
     }
 
     apiContext.setStoreId(storeId);
@@ -279,10 +348,19 @@ export function createBusinessContext(
       : [...context.stores, { ...response }];
     const nextContext = { ...context, stores };
 
+    const previousStoreId = apiContext.getStoreId();
+
+    if (previousStoreId && previousStoreId !== response.id) {
+      evictStoreQueries(businessId, previousStoreId);
+    }
+
+    // Set active store before updating context queries so synchronous
+    // subscribers never observe the new store with the previous storeId.
+    apiContext.setStoreId(response.id);
+
     client.setQueryData(businessKeys.context(businessId), nextContext);
     client.setQueryData(businessKeys.stores(businessId), stores);
-
-    selectStore(response.id);
+    syncDiscoveryListStores(businessId, stores);
 
     return nextContext;
   }

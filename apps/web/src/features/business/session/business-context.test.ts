@@ -348,6 +348,14 @@ describe('business context', () => {
       'business-1',
       'stores',
     ]);
+    expect(businessKeys.suppliers('business-1')).toEqual([
+      'business',
+      'business-1',
+      'suppliers',
+    ]);
+    expect(businessKeys.purchases('business-1', 'store-1')).toEqual(
+      businessKeys.storeScope('business-1', 'store-1', 'purchases'),
+    );
   });
 
   it('removes only previous store queries when switching stores', () => {
@@ -399,12 +407,61 @@ describe('business context', () => {
     expect(() => service.selectStore('missing')).toThrow();
   });
 
-  it('clears business context and its cached queries', () => {
+  it('cancels in-flight queries before removing them on business switch, store switch, and clear', () => {
+    const client = new QueryClient();
+    const service = createBusinessContext(client);
+    const events: string[] = [];
+    const cancelSpy = vi
+      .spyOn(client, 'cancelQueries')
+      .mockImplementation((filters) => {
+        events.push(`cancel:${JSON.stringify(filters?.queryKey)}`);
+        return Promise.resolve();
+      });
+    const removeSpy = vi
+      .spyOn(client, 'removeQueries')
+      .mockImplementation((filters) => {
+        events.push(`remove:${JSON.stringify(filters?.queryKey)}`);
+      });
+
+    const first = makeContext('business-1', ['store-1', 'store-2']);
+    const second = makeContext('business-2', ['store-9']);
+
+    service.selectBusiness(first, 'store-1');
+    events.length = 0;
+
+    service.selectStore('store-2');
+    expect(events).toEqual([
+      `cancel:${JSON.stringify(businessKeys.storeScope('business-1', 'store-1'))}`,
+      `remove:${JSON.stringify(businessKeys.storeScope('business-1', 'store-1'))}`,
+    ]);
+
+    events.length = 0;
+    service.selectBusiness(second, 'store-9');
+    expect(events).toEqual([
+      `cancel:${JSON.stringify(businessKeys.root('business-1'))}`,
+      `remove:${JSON.stringify(businessKeys.root('business-1'))}`,
+    ]);
+
+    events.length = 0;
+    service.clear();
+    expect(events).toEqual([
+      `cancel:${JSON.stringify(businessKeys.discoveryList())}`,
+      `remove:${JSON.stringify(businessKeys.discoveryList())}`,
+      `cancel:${JSON.stringify(businessKeys.root('business-2'))}`,
+      `remove:${JSON.stringify(businessKeys.root('business-2'))}`,
+    ]);
+
+    cancelSpy.mockRestore();
+    removeSpy.mockRestore();
+  });
+
+  it('clears business context and its cached queries including discovery list', () => {
     const client = new QueryClient();
     const service = createBusinessContext(client);
     const context = makeContext('business-1');
 
     service.selectBusiness(context);
+    client.setQueryData(businessKeys.discoveryList(), [context]);
     expect(client.getQueryData(businessKeys.context('business-1'))).toEqual(
       context,
     );
@@ -416,6 +473,28 @@ describe('business context', () => {
     expect(
       client.getQueryData(businessKeys.context('business-1')),
     ).toBeUndefined();
+    expect(client.getQueryData(businessKeys.discoveryList())).toBeUndefined();
+  });
+
+  it('reuses a restored ready context until forced or session changes', async () => {
+    const client = new QueryClient();
+    const service = createBusinessContext(client);
+    const context = makeContext('business-1', ['store-1']);
+
+    apiContext.setBusinessId('business-1');
+    apiContext.setStoreId('store-1');
+    getContextMock.mockResolvedValue(toContextResponse(context));
+
+    const first = await service.restore();
+    const second = await service.restore();
+
+    expect(first).toEqual({ status: 'ready', context });
+    expect(second).toEqual({ status: 'ready', context });
+    expect(getContextMock).toHaveBeenCalledTimes(1);
+
+    const forced = await service.restore({ force: true });
+    expect(forced).toEqual({ status: 'ready', context });
+    expect(getContextMock).toHaveBeenCalledTimes(2);
   });
 
   it('does not reapply context when authentication is cleared during restoration', async () => {
@@ -496,7 +575,23 @@ describe('business context', () => {
       'previous-store',
     ]);
     client.setQueryData(businessKeys.products('business-1'), ['business']);
+    client.setQueryData(businessKeys.discoveryList(), [
+      context,
+      makeContext('business-2', ['store-9']),
+    ]);
     client.setQueryData(authKeys.currentUser, { id: 'user-1' });
+
+    const observedStoreIdsDuringContextUpdate: Array<string | null> = [];
+    const unsubscribe = client.getQueryCache().subscribe((event) => {
+      if (
+        event.type === 'updated' &&
+        event.query.queryKey[0] === 'business' &&
+        event.query.queryKey[1] === 'business-1' &&
+        event.query.queryKey[2] === 'context'
+      ) {
+        observedStoreIdsDuringContextUpdate.push(apiContext.getStoreId());
+      }
+    });
 
     const generation = apiContext.getSessionGeneration();
     const result = service.applyCreatedStore(
@@ -504,7 +599,9 @@ describe('business context', () => {
       'business-1',
       generation,
     );
+    unsubscribe();
 
+    expect(observedStoreIdsDuringContextUpdate).toEqual(['store-3']);
     expect(result.stores.map((store) => store.id)).toEqual([
       'store-1',
       'store-2',
@@ -516,6 +613,9 @@ describe('business context', () => {
     expect(client.getQueryData(businessKeys.stores('business-1'))).toEqual(
       result.stores,
     );
+    expect(
+      client.getQueryData<BusinessContextData[]>(businessKeys.discoveryList()),
+    ).toEqual([result, makeContext('business-2', ['store-9'])]);
     expect(client.getQueryData(businessKeys.products('business-1'))).toEqual([
       'business',
     ]);
@@ -526,6 +626,19 @@ describe('business context', () => {
     expect(apiContext.getBusinessId()).toBe('business-1');
     expect(apiContext.getStoreId()).toBe('store-3');
     expect(apiContext.getToken()).toBe('access-token');
+  });
+
+  it('does not create a discovery list cache entry when applying a created store', () => {
+    const client = new QueryClient();
+    const service = createBusinessContext(client);
+    const context = makeContext('business-1', ['store-1']);
+
+    service.selectBusiness(context, 'store-1');
+    const generation = apiContext.getSessionGeneration();
+
+    service.applyCreatedStore(makeStore('store-2'), 'business-1', generation);
+
+    expect(client.getQueryData(businessKeys.discoveryList())).toBeUndefined();
   });
 
   it('does not duplicate a store that is already cached', () => {
